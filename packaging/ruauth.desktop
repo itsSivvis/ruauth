@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=RuAuth
-GenericName=Authenticator
-Comment=TOTP-Codes (Google Authenticator) auf dem Desktop
+GenericName=google-authenticator GUI
+Comment=Zwei-Faktor-Anmeldung (google-authenticator, PAM) einrichten und verwalten
 Exec=ruauth
 Icon=ruauth
 Terminal=false
 Categories=Utility;Security;
-Keywords=2FA;TOTP;OTP;Authenticator;
+Keywords=2FA;TOTP;OTP;PAM;SSH;google-authenticator;
 StartupWMClass=ruauth

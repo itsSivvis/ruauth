@@ -1,281 +1,230 @@
-use crate::totp::{self, Account, Algorithm};
-use crate::vault::{Payload, Vault};
+use crate::gafile::{self, GaFile, MAX_SCRATCH, Settings};
+use crate::system::{self, State};
+use crate::totp;
 use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
-use zeroize::{Zeroize, Zeroizing};
+use std::time::{Duration, Instant, SystemTime};
 
 const ACCENT: Color32 = Color32::from_rgb(255, 140, 40);
-const AUTO_LOCK: Duration = Duration::from_secs(5 * 60);
+const RED: Color32 = Color32::from_rgb(235, 90, 70);
+const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
 const CLIPBOARD_CLEAR: Duration = Duration::from_secs(30);
-const MIN_PIN_LEN: usize = 4;
 
-enum Screen {
-    Setup { pin: String, pin2: String },
-    Locked { pin: String },
-    Main,
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Code,
+    Phone,
+    Scratch,
+    Options,
+    System,
 }
 
-#[derive(Default)]
-struct Editor {
-    /// Index des bearbeiteten Kontos, `None` = neues Konto.
-    index: Option<usize>,
-    use_uri: bool,
-    uri: Zeroizing<String>,
-    name: String,
-    issuer: String,
-    secret: Zeroizing<String>,
-    algorithm: Algorithm,
-    digits: u32,
-    period: u64,
-    error: Option<String>,
+struct Setup {
+    settings: Settings,
+    scratch_count: usize,
+    generated: Option<GaFile>,
+    verify: String,
+    verified: Option<bool>,
 }
 
-struct PinChange {
-    old: String,
-    new1: String,
-    new2: String,
-    error: Option<String>,
+enum Confirm {
+    Overwrite,
+    Reset,
+    RegenerateScratch,
 }
 
 pub struct RuAuthApp {
     path: PathBuf,
-    screen: Screen,
-    vault: Option<Vault>,
-    payload: Payload,
-    error: Option<String>,
-    toast: Option<(String, Instant)>,
-    filter: String,
-    editor: Option<Editor>,
-    confirm_delete: Option<usize>,
-    pin_change: Option<PinChange>,
-    always_on_top: bool,
-    last_activity: Instant,
+    path_input: String,
+    file: Option<GaFile>,
+    load_error: Option<String>,
+    mtime: Option<SystemTime>,
+    last_poll: Instant,
+    setup: Option<Setup>,
+    confirm: Option<Confirm>,
+    tab: Tab,
+    edit: Settings,
+    label: String,
+    issuer: String,
+    show_secret: bool,
+    verify: String,
+    verified: Option<bool>,
+    qr: Option<(String, egui::TextureHandle)>,
+    status: Option<system::Status>,
+    toast: Option<(String, Instant, bool)>,
     clipboard: Option<arboard::Clipboard>,
     copied: Option<(String, Instant)>,
-    logo: Option<egui::TextureHandle>,
+    always_on_top: bool,
 }
 
 impl RuAuthApp {
     pub fn new(cc: &eframe::CreationContext<'_>, path: PathBuf) -> Self {
         setup_style(&cc.egui_ctx);
-        let screen = if Vault::exists(&path) {
-            Screen::Locked { pin: String::new() }
-        } else {
-            Screen::Setup {
-                pin: String::new(),
-                pin2: String::new(),
-            }
-        };
-        Self {
+        let host = gethostname::gethostname().to_string_lossy().into_owned();
+        let user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "user".into());
+        let mut app = Self {
+            path_input: path.display().to_string(),
             path,
-            screen,
-            vault: None,
-            payload: Payload::default(),
-            error: None,
+            file: None,
+            load_error: None,
+            mtime: None,
+            last_poll: Instant::now(),
+            setup: None,
+            confirm: None,
+            tab: Tab::Code,
+            edit: Settings::default(),
+            label: format!("{user}@{host}"),
+            issuer: host,
+            show_secret: false,
+            verify: String::new(),
+            verified: None,
+            qr: None,
+            status: None,
             toast: None,
-            filter: String::new(),
-            editor: None,
-            confirm_delete: None,
-            pin_change: None,
-            always_on_top: false,
-            last_activity: Instant::now(),
             clipboard: arboard::Clipboard::new().ok(),
             copied: None,
-            logo: load_logo(&cc.egui_ctx),
+            always_on_top: false,
+        };
+        app.reload();
+        app
+    }
+
+    // ------------------------------------------------------------ Datei
+
+    fn file_mtime(&self) -> Option<SystemTime> {
+        std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok()
+    }
+
+    fn reload(&mut self) {
+        self.mtime = self.file_mtime();
+        if !self.path.exists() {
+            self.file = None;
+            self.load_error = None;
+            if self.setup.is_none() {
+                self.start_setup();
+            }
+            return;
+        }
+        match GaFile::load(&self.path) {
+            Ok(f) => {
+                self.edit = f.settings();
+                self.file = Some(f);
+                self.load_error = None;
+                self.setup = None;
+            }
+            Err(e) => {
+                self.file = None;
+                self.load_error = Some(e);
+            }
         }
     }
 
-    fn toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
-    }
-
-    fn save(&mut self) {
-        if let Some(v) = &self.vault
-            && let Err(e) = v.save(&self.payload)
-        {
-            self.error = Some(format!("Speichern fehlgeschlagen: {e}"));
+    /// Änderungen immer auf den aktuellen Datei-Stand anwenden, damit Laufzeitdaten
+    /// des PAM-Moduls (verbrauchte Notfall-Codes usw.) nicht verloren gehen.
+    fn modify(&mut self, msg: &str, f: impl FnOnce(&mut GaFile)) {
+        let mut cur = match GaFile::load(&self.path) {
+            Ok(c) => c,
+            Err(e) => return self.notify_err(e),
+        };
+        f(&mut cur);
+        match cur.save(&self.path) {
+            Ok(()) => {
+                self.notify(msg);
+                self.reload();
+            }
+            Err(e) => self.notify_err(format!("Speichern fehlgeschlagen: {e}")),
         }
     }
 
-    fn lock(&mut self) {
-        self.vault = None;
-        self.payload = Payload::default(); // Konten werden beim Drop genullt
-        self.editor = None;
-        self.pin_change = None;
-        self.confirm_delete = None;
-        self.filter.clear();
-        self.screen = Screen::Locked { pin: String::new() };
+    fn start_setup(&mut self) {
+        self.setup = Some(Setup {
+            settings: Settings::default(),
+            scratch_count: 5,
+            generated: None,
+            verify: String::new(),
+            verified: None,
+        });
     }
 
-    fn copy(&mut self, code: &str) {
+    fn save_setup(&mut self) {
+        let Some(f) = self.setup.as_ref().and_then(|s| s.generated.clone()) else {
+            return;
+        };
+        match f.save(&self.path) {
+            Ok(()) => {
+                self.setup = None;
+                self.tab = Tab::Code;
+                self.reload();
+                self.notify(format!("{} geschrieben", self.path.display()));
+            }
+            Err(e) => self.notify_err(format!("Speichern fehlgeschlagen: {e}")),
+        }
+    }
+
+    // ------------------------------------------------------------ Helfer
+
+    fn notify(&mut self, m: impl Into<String>) {
+        self.toast = Some((m.into(), Instant::now(), false));
+    }
+
+    fn notify_err(&mut self, m: impl Into<String>) {
+        self.toast = Some((m.into(), Instant::now(), true));
+    }
+
+    fn copy(&mut self, text: &str, what: &str) {
         let ok = self
             .clipboard
             .as_mut()
-            .map(|c| c.set_text(code.to_string()).is_ok())
-            .unwrap_or(false);
+            .is_some_and(|c| c.set_text(text.to_string()).is_ok());
         if ok {
-            self.copied = Some((code.to_string(), Instant::now()));
-            self.toast(format!("{} kopiert", group(code)));
+            self.copied = Some((text.to_string(), Instant::now()));
+            self.notify(format!("{what} kopiert (wird nach 30 s geleert)"));
         } else {
-            self.toast("Zwischenablage nicht verfügbar");
+            self.notify_err("Zwischenablage nicht verfügbar");
         }
     }
 
-    /// Löscht die Zwischenablage nach 30 s, sofern dort noch unser Code steht.
     fn clear_clipboard_if_due(&mut self) {
-        let Some((code, at)) = &self.copied else {
+        let Some((text, at)) = &self.copied else {
             return;
         };
         if at.elapsed() < CLIPBOARD_CLEAR {
             return;
         }
         if let Some(cb) = self.clipboard.as_mut()
-            && cb.get_text().ok().as_deref() == Some(code.as_str())
+            && cb.get_text().ok().as_deref() == Some(text.as_str())
         {
             let _ = cb.set_text(String::new());
         }
         self.copied = None;
     }
 
-    fn legacy_imports() -> Vec<(PathBuf, String)> {
-        // Kompatibel zu JAuth: ~/.JAuth.rc (secret=…) und ~/.google_authenticator (1. Zeile)
-        let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) else {
-            return vec![];
-        };
-        let mut out = vec![];
-        for (file, prefix) in [
-            (".JAuth.rc", Some("secret=")),
-            (".google_authenticator", None),
-        ] {
-            let p = home.join(file);
-            let Ok(text) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            let line = match prefix {
-                Some(pre) => text
-                    .lines()
-                    .find_map(|l| l.trim().strip_prefix(pre).map(str::to_string)),
-                None => text.lines().next().map(|l| l.trim().to_string()),
-            };
-            if let Some(s) = line.and_then(|l| totp::normalize_secret(&l).ok()) {
-                out.push((p, s));
-            }
-        }
-        out
-    }
+    // ------------------------------------------------------------ Oberfläche
 
-    // ---------------------------------------------------------------- Screens
-
-    fn ui_setup(&mut self, ui: &mut egui::Ui) {
-        let tex = self.logo.clone();
-        let Screen::Setup { pin, pin2 } = &mut self.screen else {
-            return;
-        };
-        let mut submit = false;
-        centered(ui, |ui| {
-            logo(ui, &tex);
-            ui.heading("Willkommen bei RuAuth");
-            ui.label(
-                "Lege eine PIN bzw. ein Passwort fest.\nDamit werden deine Secrets verschlüsselt.",
-            );
-            ui.add_space(8.0);
-            let r1 = ui.add(
-                egui::TextEdit::singleline(pin)
-                    .password(true)
-                    .hint_text("PIN / Passwort"),
-            );
-            if ui.memory(|m| m.focused().is_none()) {
-                r1.request_focus();
-            }
-            let r2 = ui.add(
-                egui::TextEdit::singleline(pin2)
-                    .password(true)
-                    .hint_text("Wiederholen"),
-            );
-            submit |= r2.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(4.0);
-            submit |= ui.add(accent_button("Tresor anlegen")).clicked();
-        });
-        if submit {
-            if pin.chars().count() < MIN_PIN_LEN {
-                self.error = Some(format!("Mindestens {MIN_PIN_LEN} Zeichen."));
-            } else if pin != pin2 {
-                self.error = Some("Die Eingaben stimmen nicht überein.".into());
-            } else {
-                match Vault::create(self.path.clone(), pin) {
-                    Ok(v) => {
-                        pin.zeroize();
-                        pin2.zeroize();
-                        self.vault = Some(v);
-                        self.error = None;
-                        self.screen = Screen::Main;
-                        self.toast("Tresor angelegt");
-                    }
-                    Err(e) => self.error = Some(e),
-                }
-            }
-        }
-    }
-
-    fn ui_locked(&mut self, ui: &mut egui::Ui) {
-        let tex = self.logo.clone();
-        let Screen::Locked { pin } = &mut self.screen else {
-            return;
-        };
-        let mut submit = false;
-        centered(ui, |ui| {
-            logo(ui, &tex);
-            ui.heading("RuAuth ist gesperrt");
-            ui.add_space(8.0);
-            let r = ui.add(
-                egui::TextEdit::singleline(pin)
-                    .password(true)
-                    .hint_text("PIN / Passwort"),
-            );
-            if ui.memory(|m| m.focused().is_none()) {
-                r.request_focus();
-            }
-            submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            ui.add_space(4.0);
-            submit |= ui.add(accent_button("Entsperren")).clicked();
-        });
-        if submit && !pin.is_empty() {
-            match Vault::open(self.path.clone(), pin) {
-                Ok((v, p)) => {
-                    pin.zeroize();
-                    self.vault = Some(v);
-                    self.payload = p;
-                    self.error = None;
-                    self.screen = Screen::Main;
-                }
-                Err(e) => {
-                    pin.zeroize();
-                    self.error = Some(e);
-                }
-            }
-        }
-    }
-
-    fn ui_top_bar(&mut self, ui: &mut egui::Ui) {
+    fn ui_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui.add(accent_button("+ Hinzufügen")).clicked() {
-                self.editor = Some(Editor {
-                    digits: 6,
-                    period: 30,
-                    ..Default::default()
-                });
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Suchen …")
+            ui.label("Datei:");
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.path_input)
                     .desired_width(ui.available_width() - 130.0),
             );
-            if ui.button("Sperren").on_hover_text("Sperren").clicked() {
-                self.lock();
-                return;
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Laden").clicked() || enter {
+                self.path = PathBuf::from(expand_tilde(self.path_input.trim()));
+                self.path_input = self.path.display().to_string();
+                self.setup = None;
+                self.show_secret = false;
+                self.reload();
             }
             ui.menu_button("Menü", |ui| {
+                if ui.button("Neu einrichten (neues Secret) …").clicked() {
+                    self.confirm = Some(Confirm::Reset);
+                    ui.close();
+                }
                 if ui
                     .checkbox(&mut self.always_on_top, "Immer im Vordergrund")
                     .changed()
@@ -288,416 +237,587 @@ impl RuAuthApp {
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
                 }
-                if ui.button("PIN / Passwort ändern …").clicked() {
-                    self.pin_change = Some(PinChange {
-                        old: String::new(),
-                        new1: String::new(),
-                        new2: String::new(),
-                        error: None,
-                    });
+                if ui.button("Standarddatei öffnen").clicked() {
+                    self.path = gafile::default_path();
+                    self.path_input = self.path.display().to_string();
+                    self.setup = None;
+                    self.show_secret = false;
+                    self.reload();
                     ui.close();
-                }
-                let imports = Self::legacy_imports();
-                if !imports.is_empty() {
-                    ui.separator();
-                    for (p, secret) in imports {
-                        let label = format!("Importieren aus {}", p.display());
-                        if ui.button(label).clicked() {
-                            if self.payload.accounts.iter().any(|a| a.secret == secret) {
-                                self.toast("Bereits vorhanden");
-                            } else {
-                                let name = p.file_name().unwrap_or_default().to_string_lossy();
-                                self.payload.accounts.push(Account {
-                                    name: format!("Import {name}"),
-                                    issuer: String::new(),
-                                    secret,
-                                    algorithm: Algorithm::Sha1,
-                                    digits: 6,
-                                    period: 30,
-                                });
-                                self.save();
-                                self.toast("Importiert");
-                            }
-                            ui.close();
-                        }
-                    }
                 }
                 ui.separator();
                 ui.label(RichText::new(format!("RuAuth {}", env!("CARGO_PKG_VERSION"))).weak());
-                if let Some(v) = &self.vault {
-                    ui.label(RichText::new(v.path().display().to_string()).weak().small());
-                }
+                ui.hyperlink_to("Projektseite", "https://github.com/itsSivvis/ruauth");
             });
         });
     }
 
-    fn ui_accounts(&mut self, ui: &mut egui::Ui) {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let now = now_ms / 1000;
-
-        if self.payload.accounts.is_empty() {
-            centered(ui, |ui| {
-                ui.label(RichText::new("Noch keine Konten").size(18.0));
-                ui.label("Füge ein Konto über „+ Hinzufügen“ hinzu –\nmit Secret-Schlüssel oder otpauth://-URI.");
-            });
-            return;
-        }
-
-        let filter = self.filter.to_lowercase();
-        let mut action: Option<(usize, &'static str, String)> = None;
-        let mut swap: Option<(usize, usize)> = None;
-        let len = self.payload.accounts.len();
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
+    fn settings_form(ui: &mut egui::Ui, s: &mut Settings, id: &str) {
+        egui::Grid::new(id)
+            .num_columns(2)
+            .spacing([12.0, 8.0])
             .show(ui, |ui| {
-                for (i, acc) in self.payload.accounts.iter().enumerate() {
-                    let name = acc.display_name();
-                    if !filter.is_empty() && !name.to_lowercase().contains(&filter) {
-                        continue;
-                    }
-                    let period = acc.period.max(1);
-                    let code = acc.code_at(now);
-                    let next = acc.code_at(now + period);
-                    let elapsed = (now_ms % (period * 1000)) as f32 / 1000.0;
-                    let remaining = period as f32 - elapsed;
-                    let frac = remaining / period as f32;
-                    let urgent = remaining <= 5.0;
-
-                    egui::Frame::group(ui.style())
-                        .fill(ui.visuals().faint_bg_color)
-                        .corner_radius(8.0)
-                        .inner_margin(10.0)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&name).strong());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.menu_button(" … ", |ui| {
-                                            if ui.button("Bearbeiten").clicked() {
-                                                action = Some((i, "edit", String::new()));
-                                                ui.close();
-                                            }
-                                            if i > 0 && ui.button("Nach oben").clicked() {
-                                                swap = Some((i, i - 1));
-                                                ui.close();
-                                            }
-                                            if i + 1 < len && ui.button("Nach unten").clicked() {
-                                                swap = Some((i, i + 1));
-                                                ui.close();
-                                            }
-                                            if ui.button("Löschen").clicked() {
-                                                action = Some((i, "delete", String::new()));
-                                                ui.close();
-                                            }
-                                        });
-                                    },
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                let color = if urgent {
-                                    Color32::from_rgb(235, 90, 70)
-                                } else {
-                                    ACCENT
-                                };
-                                let r = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(group(&code))
-                                                .monospace()
-                                                .size(30.0)
-                                                .color(color),
-                                        )
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text("Klicken zum Kopieren");
-                                if r.clicked() {
-                                    action = Some((i, "copy", code.clone()));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.button("Kopieren").clicked() {
-                                            action = Some((i, "copy", code.clone()));
-                                        }
-                                    },
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                let r = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(format!("nächster: {}", group(&next)))
-                                                .weak(),
-                                        )
-                                        .sense(egui::Sense::click()),
-                                    )
-                                    .on_hover_text("Klicken, um den nächsten Code zu kopieren");
-                                if r.clicked() {
-                                    action = Some((i, "copy", next.clone()));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:>2.0} s", remaining.ceil()))
-                                                .weak(),
-                                        );
-                                    },
-                                );
-                            });
-                            let bar_color = if urgent {
-                                Color32::from_rgb(235, 90, 70)
-                            } else {
-                                ACCENT
-                            };
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .desired_height(4.0)
-                                    .fill(bar_color)
-                                    .corner_radius(2.0),
-                            );
-                        });
-                    ui.add_space(6.0);
-                }
-            });
-
-        if let Some((a, b)) = swap {
-            self.payload.accounts.swap(a, b);
-            self.save();
-        }
-        match action {
-            Some((_, "copy", code)) => self.copy(&code),
-            Some((i, "edit", _)) => {
-                let a = &self.payload.accounts[i];
-                self.editor = Some(Editor {
-                    index: Some(i),
-                    name: a.name.clone(),
-                    issuer: a.issuer.clone(),
-                    secret: Zeroizing::new(a.secret.clone()),
-                    algorithm: a.algorithm,
-                    digits: a.digits,
-                    period: a.period,
-                    ..Default::default()
+                ui.label("Verfahren");
+                ui.horizontal(|ui| {
+                    ui.radio_value(&mut s.totp, true, "Zeitbasiert (TOTP)");
+                    ui.radio_value(&mut s.totp, false, "Zählerbasiert (HOTP)");
                 });
-            }
-            Some((i, "delete", _)) => self.confirm_delete = Some(i),
-            _ => {}
+                ui.end_row();
+
+                if s.totp {
+                    ui.label("Wiederverwendung");
+                    ui.checkbox(&mut s.disallow_reuse, "Jeden Code nur einmal akzeptieren")
+                        .on_hover_text(
+                            "Schützt vor Man-in-the-Middle-Angriffen: ein Code gilt nur einmal \
+                             (max. eine Anmeldung pro Intervall).",
+                        );
+                    ui.end_row();
+
+                    ui.label("Intervall");
+                    ui.add(egui::Slider::new(&mut s.step, 1..=60).suffix(" s"))
+                        .on_hover_text(
+                            "Standard 30 s – andere Werte unterstützt nicht jede Handy-App.",
+                        );
+                    ui.end_row();
+                }
+
+                ui.label("Zeitfenster");
+                ui.vertical(|ui| {
+                    ui.add(egui::Slider::new(&mut s.window, 1..=21).suffix(" Codes"));
+                    let hint = if s.totp {
+                        let skew = (s.window.saturating_sub(1) / 2) as u64 * s.step;
+                        format!(
+                            "gleichzeitig gültig, toleriert ca. ±{skew} s Uhrzeitabweichung \
+                             (Standard 3, bei Problemen 17)"
+                        )
+                    } else {
+                        "so viele unbenutzte Codes werden im Voraus akzeptiert (Standard 3)".into()
+                    };
+                    ui.label(RichText::new(hint).weak().small());
+                });
+                ui.end_row();
+
+                ui.label("Rate-Limit");
+                ui.vertical(|ui| {
+                    let mut on = s.rate_limit.is_some();
+                    if ui.checkbox(&mut on, "Anmeldeversuche begrenzen").changed() {
+                        s.rate_limit = on.then_some((3, 30));
+                    }
+                    if let Some((n, m)) = s.rate_limit.as_mut() {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(n).range(1..=10));
+                            ui.label("Versuche pro");
+                            ui.add(egui::DragValue::new(m).range(15..=600).suffix(" s"));
+                        });
+                    }
+                });
+                ui.end_row();
+            });
+    }
+
+    fn ui_setup(&mut self, ui: &mut egui::Ui) {
+        let exists = self.path.exists();
+        let generated = self.setup.as_ref().and_then(|s| s.generated.clone());
+        match generated {
+            None => self.ui_setup_options(ui, exists),
+            Some(f) => self.ui_setup_enroll(ui, f, exists),
         }
     }
 
-    fn ui_editor(&mut self, ctx: &egui::Context) {
-        let Some(ed) = self.editor.as_mut() else {
+    fn ui_setup_options(&mut self, ui: &mut egui::Ui, exists: bool) {
+        let mut cancel = false;
+        let Some(st) = self.setup.as_mut() else {
             return;
         };
-        let mut open = true;
-        let mut done: Option<Account> = None;
-        let mut cancel = false;
-        let title = if ed.index.is_some() {
-            "Konto bearbeiten"
-        } else {
-            "Konto hinzufügen"
-        };
-        egui::Window::new(title)
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                if ed.index.is_none() {
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut ed.use_uri, false, "Secret-Schlüssel");
-                        ui.selectable_value(&mut ed.use_uri, true, "otpauth://-URI");
-                    });
-                    ui.separator();
-                }
-                if ed.use_uri {
-                    ui.label("URI (z. B. aus einem QR-Code-Scanner):");
-                    ui.add(
-                        egui::TextEdit::multiline(&mut *ed.uri)
-                            .desired_rows(3)
-                            .hint_text("otpauth://totp/Anbieter:konto?secret=…"),
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.heading("Zwei-Faktor-Anmeldung einrichten");
+                ui.label(
+                    "Erzeugt – wie das Kommandozeilenprogramm google-authenticator – ein neues \
+                     Secret samt Notfall-Codes für pam_google_authenticator (SSH, sudo, Login).",
+                );
+                if exists {
+                    ui.add_space(4.0);
+                    ui.colored_label(
+                        RED,
+                        "Die vorhandene Datei wird beim Speichern ersetzt – das bisherige \
+                         Konto in der Handy-App ist danach ungültig.",
                     );
-                } else {
-                    egui::Grid::new("ed")
-                        .num_columns(2)
-                        .spacing([8.0, 6.0])
-                        .show(ui, |ui| {
-                            ui.label("Name");
-                            ui.text_edit_singleline(&mut ed.name);
-                            ui.end_row();
-                            ui.label("Anbieter");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut ed.issuer).hint_text("optional"),
-                            );
-                            ui.end_row();
-                            ui.label("Secret");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut *ed.secret)
-                                    .password(ed.index.is_some())
-                                    .hint_text("Base32, z. B. JBSW Y3DP …"),
-                            );
-                            ui.end_row();
-                        });
-                    egui::CollapsingHeader::new("Erweitert").show(ui, |ui| {
-                        egui::Grid::new("adv").num_columns(2).show(ui, |ui| {
-                            ui.label("Algorithmus");
-                            egui::ComboBox::from_id_salt("alg")
-                                .selected_text(ed.algorithm.name())
-                                .show_ui(ui, |ui| {
-                                    for a in Algorithm::ALL {
-                                        ui.selectable_value(&mut ed.algorithm, a, a.name());
-                                    }
-                                });
-                            ui.end_row();
-                            ui.label("Stellen");
-                            ui.add(egui::Slider::new(&mut ed.digits, 6..=8));
-                            ui.end_row();
-                            ui.label("Intervall (s)");
-                            ui.add(egui::Slider::new(&mut ed.period, 10..=120));
-                            ui.end_row();
-                        });
-                    });
                 }
-                if let Some(e) = &ed.error {
-                    ui.colored_label(Color32::from_rgb(235, 90, 70), e);
-                }
-                ui.add_space(6.0);
+                ui.add_space(10.0);
+                Self::settings_form(ui, &mut st.settings, "setup");
                 ui.horizontal(|ui| {
-                    if ui.add(accent_button("Speichern")).clicked() {
-                        let res = if ed.use_uri {
-                            Account::from_uri(&ed.uri)
-                        } else {
-                            totp::normalize_secret(&ed.secret).and_then(|secret| {
-                                let name = ed.name.trim().to_string();
-                                if name.is_empty() && ed.issuer.trim().is_empty() {
-                                    return Err("Bitte einen Namen angeben".into());
-                                }
-                                Ok(Account {
-                                    name,
-                                    issuer: ed.issuer.trim().to_string(),
-                                    secret,
-                                    algorithm: ed.algorithm,
-                                    digits: ed.digits,
-                                    period: ed.period,
-                                })
-                            })
-                        };
-                        match res {
-                            Ok(a) => done = Some(a),
-                            Err(e) => ed.error = Some(e),
-                        }
+                    ui.label("Notfall-Codes");
+                    ui.add(egui::Slider::new(&mut st.scratch_count, 0..=MAX_SCRATCH));
+                });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(accent_button("Secret erzeugen")).clicked() {
+                        st.generated = Some(GaFile::generate(&st.settings, st.scratch_count));
+                        st.verify.clear();
+                        st.verified = None;
                     }
-                    if ui.button("Abbrechen").clicked() {
+                    if exists && ui.button("Abbrechen").clicked() {
                         cancel = true;
                     }
                 });
             });
-        if let Some(acc) = done {
-            let idx = ed.index;
-            match idx {
-                Some(i) => self.payload.accounts[i] = acc,
-                None => self.payload.accounts.push(acc),
-            }
-            self.editor = None;
-            self.save();
-            self.toast("Gespeichert");
-        } else if cancel || !open {
-            self.editor = None;
+        if cancel {
+            self.setup = None;
         }
     }
 
-    fn ui_confirm_delete(&mut self, ctx: &egui::Context) {
-        let Some(i) = self.confirm_delete else { return };
-        let Some(name) = self.payload.accounts.get(i).map(|a| a.display_name()) else {
-            self.confirm_delete = None;
+    fn ui_setup_enroll(&mut self, ui: &mut egui::Ui, f: GaFile, exists: bool) {
+        let uri = f.uri(&self.label, &self.issuer);
+        let tex = qr_cached(&mut self.qr, ui.ctx(), &uri);
+        let mut save = false;
+        let mut back = false;
+        let mut copy: Option<(String, &str)> = None;
+        let Some(st) = self.setup.as_mut() else {
             return;
         };
-        egui::Window::new("Konto löschen?")
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.heading("Mit der Handy-App verbinden");
+                ui.label("QR-Code mit Google Authenticator, Aegis, FreeOTP o. Ä. scannen:");
+                ui.add_space(4.0);
+                label_issuer(ui, &mut self.label, &mut self.issuer);
+                if let Some(t) = &tex {
+                    ui.vertical_centered(|ui| {
+                        ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(220.0, 220.0)));
+                    });
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Secret:");
+                    ui.label(RichText::new(group_secret(&f.secret)).monospace());
+                    if ui.small_button("Kopieren").clicked() {
+                        copy = Some((f.secret.clone(), "Secret"));
+                    }
+                });
+                if !f.scratch.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Notfall-Codes – sicher aufbewahren, jeder gilt einmal:")
+                            .strong(),
+                    );
+                    scratch_grid(ui, &f.scratch);
+                    if ui.small_button("Alle kopieren").clicked() {
+                        copy = Some((f.scratch.join("\n"), "Notfall-Codes"));
+                    }
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label("Zur Kontrolle den Code aus der App eingeben (optional):");
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut st.verify)
+                            .desired_width(120.0)
+                            .hint_text("123456"),
+                    );
+                    if r.changed() {
+                        st.verified = (st.verify.trim().len() >= 6)
+                            .then(|| f.verify(&st.verify, totp::now_unix()));
+                    }
+                    match st.verified {
+                        Some(true) => ui.colored_label(GREEN, "Code stimmt"),
+                        Some(false) => {
+                            ui.colored_label(RED, "Code passt nicht – Scan/Uhrzeit prüfen")
+                        }
+                        None => ui.label(""),
+                    };
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    save = ui.add(accent_button("Datei schreiben")).clicked();
+                    back = ui.button("Zurück").clicked();
+                });
+                ui.label(
+                    RichText::new(format!("Ziel: {}", self.path.display()))
+                        .weak()
+                        .small(),
+                );
+            });
+        if let Some((t, w)) = copy {
+            self.copy(&t, w);
+        }
+        if back && let Some(st) = self.setup.as_mut() {
+            st.generated = None;
+        }
+        if save {
+            if exists {
+                self.confirm = Some(Confirm::Overwrite);
+            } else {
+                self.save_setup();
+            }
+        }
+    }
+
+    fn ui_manage(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (t, name) in [
+                (Tab::Code, "Code"),
+                (Tab::Phone, "Handy-App"),
+                (Tab::Scratch, "Notfall-Codes"),
+                (Tab::Options, "Optionen"),
+                (Tab::System, "PAM / SSH"),
+            ] {
+                ui.selectable_value(&mut self.tab, t, name);
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.tab {
+                Tab::Code => self.tab_code(ui),
+                Tab::Phone => self.tab_phone(ui),
+                Tab::Scratch => self.tab_scratch(ui),
+                Tab::Options => self.tab_options(ui),
+                Tab::System => self.tab_system(ui),
+            });
+    }
+
+    fn tab_code(&mut self, ui: &mut egui::Ui) {
+        let Some(f) = self.file.clone() else {
+            return;
+        };
+        let s = f.settings();
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let now = now_ms / 1000;
+        let counter = f.counter(now);
+        let code = totp::code(&f.secret, counter);
+        let next = totp::code(&f.secret, counter + 1);
+        let mut copy = false;
+
+        ui.add_space(10.0);
+        ui.vertical_centered(|ui| {
+            let (color, info, frac) = if s.totp {
+                let step_ms = s.step.max(1) * 1000;
+                let remaining = (step_ms - now_ms % step_ms) as f32 / 1000.0;
+                let color = if remaining <= 5.0 { RED } else { ACCENT };
+                let info = format!(
+                    "noch {:.0} s  ·  nächster: {}",
+                    remaining.ceil(),
+                    group(&next)
+                );
+                (color, info, Some(remaining / s.step as f32))
+            } else {
+                let info = format!("HOTP-Zähler {counter} – zählt bei jeder Anmeldung weiter");
+                (ACCENT, info, None)
+            };
+            let r = ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(group(&code))
+                            .monospace()
+                            .size(46.0)
+                            .color(color),
+                    )
+                    .sense(egui::Sense::click()),
+                )
+                .on_hover_text("Klicken zum Kopieren");
+            copy |= r.clicked();
+            if let Some(frac) = frac {
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .desired_width(260.0)
+                        .desired_height(5.0)
+                        .fill(color),
+                );
+            }
+            ui.label(RichText::new(info).weak());
+            ui.add_space(6.0);
+            copy |= ui.add(accent_button("Kopieren")).clicked();
+        });
+
+        ui.add_space(16.0);
+        ui.separator();
+        ui.label(RichText::new("Code prüfen").strong());
+        ui.label(
+            RichText::new(
+                "Prüft wie das PAM-Modul (Zeitfenster, Notfall-Codes), ohne etwas zu verbrauchen.",
+            )
+            .weak()
+            .small(),
+        );
+        ui.horizontal(|ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.verify)
+                    .desired_width(140.0)
+                    .hint_text("Code"),
+            );
+            if r.changed() {
+                self.verified =
+                    (self.verify.trim().len() >= 6).then(|| f.verify(&self.verify, now));
+            }
+            match self.verified {
+                Some(true) => ui.colored_label(GREEN, "gültig"),
+                Some(false) => ui.colored_label(RED, "ungültig"),
+                None => ui.label(""),
+            };
+        });
+
+        ui.add_space(12.0);
+        ui.separator();
+        summary(ui, &f, &s);
+        if let Some(p) = gafile::permission_problem(&self.path) {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(RED, p);
+                if ui.button("Auf 0400 setzen").clicked() {
+                    match gafile::fix_permissions(&self.path) {
+                        Ok(()) => self.notify("Rechte korrigiert"),
+                        Err(e) => self.notify_err(e),
+                    }
+                }
+            });
+        }
+        if copy {
+            self.copy(&code, "Code");
+        }
+    }
+
+    fn tab_phone(&mut self, ui: &mut egui::Ui) {
+        let Some(f) = self.file.clone() else {
+            return;
+        };
+        ui.label("Konto (erneut) in eine Handy-App übernehmen, z. B. auf ein neues Telefon:");
+        ui.add_space(4.0);
+        label_issuer(ui, &mut self.label, &mut self.issuer);
+        ui.label(
+            RichText::new(
+                "Kontoname und Aussteller stehen nicht in der Datei – nur Anzeige in der App.",
+            )
+            .weak()
+            .small(),
+        );
+        ui.add_space(4.0);
+        let mut copy = None;
+        if self.show_secret {
+            let uri = f.uri(&self.label, &self.issuer);
+            if let Some(t) = qr_cached(&mut self.qr, ui.ctx(), &uri) {
+                ui.vertical_centered(|ui| {
+                    ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(220.0, 220.0)));
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.label("Secret:");
+                ui.label(RichText::new(group_secret(&f.secret)).monospace());
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Secret kopieren").clicked() {
+                    copy = Some((f.secret.clone(), "Secret"));
+                }
+                if ui.button("otpauth-URI kopieren").clicked() {
+                    copy = Some((uri.clone(), "URI"));
+                }
+                if ui.button("Verbergen").clicked() {
+                    self.show_secret = false;
+                }
+            });
+        } else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(30.0);
+                ui.label("QR-Code und Secret sind verborgen.");
+                if ui.add(accent_button("Anzeigen")).clicked() {
+                    self.show_secret = true;
+                }
+            });
+        }
+        if let Some((t, w)) = copy {
+            self.copy(&t, w);
+        }
+    }
+
+    fn tab_scratch(&mut self, ui: &mut egui::Ui) {
+        let Some(f) = self.file.clone() else {
+            return;
+        };
+        ui.label(
+            "Notfall-Codes ersetzen den 6-stelligen Code, wenn das Handy fehlt. Jeder Code \
+             funktioniert genau einmal und wird danach vom PAM-Modul aus der Datei gelöscht.",
+        );
+        ui.add_space(6.0);
+        if f.scratch.is_empty() {
+            ui.colored_label(RED, "Keine Notfall-Codes mehr vorhanden.");
+        } else {
+            ui.label(RichText::new(format!("{} verbleibend:", f.scratch.len())).strong());
+            scratch_grid(ui, &f.scratch);
+        }
+        ui.add_space(8.0);
+        let mut copy = false;
+        ui.horizontal(|ui| {
+            copy = !f.scratch.is_empty() && ui.button("Alle kopieren").clicked();
+            if f.scratch.len() < MAX_SCRATCH && ui.button("Code hinzufügen").clicked() {
+                self.modify("Notfall-Code hinzugefügt", |g| {
+                    g.scratch.push(gafile::new_scratch_code())
+                });
+            }
+            if ui.button("Alle neu erzeugen …").clicked() {
+                self.confirm = Some(Confirm::RegenerateScratch);
+            }
+        });
+        if copy {
+            self.copy(&f.scratch.join("\n"), "Notfall-Codes");
+        }
+    }
+
+    fn tab_options(&mut self, ui: &mut egui::Ui) {
+        let Some(f) = self.file.clone() else {
+            return;
+        };
+        let current = f.settings();
+        Self::settings_form(ui, &mut self.edit, "opts");
+        if self.edit.totp != current.totp {
+            ui.colored_label(
+                RED,
+                "Beim Wechsel des Verfahrens muss das Konto in der Handy-App neu angelegt \
+                 werden (Tab „Handy-App“).",
+            );
+        }
+        ui.add_space(8.0);
+        let dirty = self.edit != current;
+        ui.horizontal(|ui| {
+            if ui.add_enabled(dirty, accent_button("Speichern")).clicked() {
+                let s = self.edit.clone();
+                self.modify("Optionen gespeichert", |g| g.apply(&s));
+            }
+            if ui
+                .add_enabled(dirty, egui::Button::new("Verwerfen"))
+                .clicked()
+            {
+                self.edit = current.clone();
+            }
+        });
+    }
+
+    fn tab_system(&mut self, ui: &mut egui::Ui) {
+        if self.status.is_none() {
+            self.status = Some(system::detect());
+        }
+        let mut copy = None;
+        let mut refresh = false;
+        if let Some(st) = &self.status {
+            if cfg!(windows) {
+                ui.label(
+                    "Windows nutzt kein PAM. Die Datei kann hier erzeugt und anschließend als \
+                     ~/.google_authenticator auf den Linux-Server kopiert werden (Rechte 0400).",
+                );
+                ui.add_space(8.0);
+            } else {
+                egui::Grid::new("sys")
+                    .num_columns(2)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("PAM-Modul installiert");
+                        state_label(ui, st.module, st.module_path.as_deref());
+                        ui.end_row();
+                        ui.label("In /etc/pam.d/sshd aktiv");
+                        state_label(ui, st.pam_sshd, None);
+                        ui.end_row();
+                        ui.label("sshd: KbdInteractiveAuthentication");
+                        state_label(ui, st.sshd_kbd, None);
+                        ui.end_row();
+                        ui.label("sshd: AuthenticationMethods");
+                        ui.label(st.sshd_methods.as_deref().unwrap_or("(nicht gesetzt)"));
+                        ui.end_row();
+                    });
+                refresh = ui.small_button("Erneut prüfen").clicked();
+                ui.add_space(8.0);
+            }
+            ui.label(
+                RichText::new(
+                    "RuAuth ändert keine Systemdateien. Diese Schritte bitte selbst als root ausführen:",
+                )
+                .weak(),
+            );
+            for (title, text) in [
+                ("1. Paket installieren", st.install_cmd.as_str()),
+                ("2. PAM für SSH aktivieren", system::PAM_SNIPPET),
+                ("3. sshd konfigurieren", system::SSHD_SNIPPET),
+                ("4. sshd neu starten", system::RESTART_SNIPPET),
+            ] {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(title).strong());
+                    if ui.small_button("Kopieren").clicked() {
+                        copy = Some(text.to_string());
+                    }
+                });
+                egui::Frame::group(ui.style())
+                    .fill(ui.visuals().extreme_bg_color)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(text).monospace().small());
+                    });
+            }
+        }
+        if refresh {
+            self.status = None;
+        }
+        if let Some(c) = copy {
+            self.copy(&c, "Text");
+        }
+    }
+
+    fn ui_confirm(&mut self, ctx: &egui::Context) {
+        let Some(c) = &self.confirm else {
+            return;
+        };
+        let (title, text, button) = match c {
+            Confirm::Overwrite => (
+                "Datei ersetzen?",
+                "Die vorhandene Datei wird überschrieben. Das alte Secret und alle alten \
+                 Notfall-Codes werden ungültig.",
+                "Ersetzen",
+            ),
+            Confirm::Reset => (
+                "Neu einrichten?",
+                "Es wird ein neues Secret erzeugt. Nach dem Speichern muss das Konto in der \
+                 Handy-App neu angelegt werden.",
+                "Weiter",
+            ),
+            Confirm::RegenerateScratch => (
+                "Notfall-Codes neu erzeugen?",
+                "Alle bisherigen Notfall-Codes werden ungültig.",
+                "Neu erzeugen",
+            ),
+        };
+        let mut yes = false;
+        let mut no = false;
+        egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "„{name}“ wirklich löschen?\nDas kann nicht rückgängig gemacht werden."
-                ));
+                ui.set_max_width(320.0);
+                ui.label(text);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(RichText::new("Löschen").color(Color32::from_rgb(235, 90, 70)))
-                        .clicked()
-                    {
-                        self.payload.accounts.remove(i);
-                        self.confirm_delete = None;
-                        self.save();
-                        self.toast("Gelöscht");
-                    }
-                    if ui.button("Abbrechen").clicked() {
-                        self.confirm_delete = None;
-                    }
+                    yes = ui.button(RichText::new(button).color(RED)).clicked();
+                    no = ui.button("Abbrechen").clicked();
                 });
             });
-    }
-
-    fn ui_pin_change(&mut self, ctx: &egui::Context) {
-        let Some(pc) = self.pin_change.as_mut() else {
-            return;
-        };
-        let mut close = false;
-        let mut submit = false;
-        egui::Window::new("PIN / Passwort ändern")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut pc.old)
-                        .password(true)
-                        .hint_text("Aktuell"),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut pc.new1)
-                        .password(true)
-                        .hint_text("Neu"),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut pc.new2)
-                        .password(true)
-                        .hint_text("Neu wiederholen"),
-                );
-                if let Some(e) = &pc.error {
-                    ui.colored_label(Color32::from_rgb(235, 90, 70), e);
+        if yes {
+            match self.confirm.take() {
+                Some(Confirm::Overwrite) => self.save_setup(),
+                Some(Confirm::Reset) => {
+                    self.start_setup();
+                    self.show_secret = false;
                 }
-                ui.horizontal(|ui| {
-                    submit = ui.add(accent_button("Ändern")).clicked();
-                    close = ui.button("Abbrechen").clicked();
-                });
-            });
-        if submit {
-            if pc.new1.chars().count() < MIN_PIN_LEN {
-                pc.error = Some(format!("Mindestens {MIN_PIN_LEN} Zeichen."));
-            } else if pc.new1 != pc.new2 {
-                pc.error = Some("Die neuen Eingaben stimmen nicht überein.".into());
-            } else if Vault::open(self.path.clone(), &pc.old).is_err() {
-                pc.error = Some("Aktuelle PIN ist falsch.".into());
-            } else if let Some(v) = self.vault.as_mut() {
-                match v.change_password(&pc.new1, &self.payload) {
-                    Ok(()) => {
-                        close = true;
-                        self.toast = Some(("PIN geändert".into(), Instant::now()));
-                    }
-                    Err(e) => pc.error = Some(e),
+                Some(Confirm::RegenerateScratch) => {
+                    self.modify("Notfall-Codes neu erzeugt", |g| {
+                        let n = g.scratch.len().clamp(5, MAX_SCRATCH);
+                        g.scratch = (0..n).map(|_| gafile::new_scratch_code()).collect();
+                    });
                 }
+                None => {}
             }
-        }
-        if close && let Some(mut pc) = self.pin_change.take() {
-            pc.old.zeroize();
-            pc.new1.zeroize();
-            pc.new2.zeroize();
+        } else if no {
+            self.confirm = None;
         }
     }
 }
@@ -705,95 +825,192 @@ impl RuAuthApp {
 impl eframe::App for RuAuthApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
-        // Aktivität → Auto-Lock-Timer zurücksetzen
-        if ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
-            self.last_activity = Instant::now();
-        }
-        if matches!(self.screen, Screen::Main) && self.last_activity.elapsed() > AUTO_LOCK {
-            self.lock();
-            self.error = Some("Automatisch gesperrt (Inaktivität)".into());
-        }
         self.clear_clipboard_if_due();
+
+        // Änderungen von außen (PAM-Modul, CLI) automatisch übernehmen
+        if self.last_poll.elapsed() > Duration::from_secs(1) {
+            self.last_poll = Instant::now();
+            if self.setup.is_none() && self.file_mtime() != self.mtime {
+                self.reload();
+            }
+        }
         if self
             .toast
             .as_ref()
-            .is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(2))
+            .is_some_and(|(_, t, err)| t.elapsed() > Duration::from_secs(if *err { 6 } else { 3 }))
         {
             self.toast = None;
         }
 
-        egui::Panel::bottom("status").show(ui, |ui| {
-            if let Some(e) = &self.error {
-                ui.colored_label(Color32::from_rgb(235, 90, 70), e);
-            } else if let Some((t, _)) = &self.toast {
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(4.0);
+            self.ui_header(ui);
+            ui.add_space(2.0);
+        });
+        egui::Panel::bottom("status").show(ui, |ui| match &self.toast {
+            Some((t, _, true)) => {
+                ui.colored_label(RED, t);
+            }
+            Some((t, _, false)) => {
                 ui.colored_label(ACCENT, t);
-            } else {
-                ui.label(RichText::new("RuAuth").weak().small());
+            }
+            None => {
+                ui.label(
+                    RichText::new("RuAuth – Oberfläche für google-authenticator (PAM)")
+                        .weak()
+                        .small(),
+                );
             }
         });
-
-        if matches!(self.screen, Screen::Main) {
-            egui::Panel::top("top").show(ui, |ui| {
-                ui.add_space(4.0);
-                self.ui_top_bar(ui);
-                ui.add_space(2.0);
-            });
-        }
-
-        egui::CentralPanel::default().show(ui, |ui| match self.screen {
-            Screen::Setup { .. } => self.ui_setup(ui),
-            Screen::Locked { .. } => self.ui_locked(ui),
-            Screen::Main => self.ui_accounts(ui),
-        });
-
-        if matches!(self.screen, Screen::Main) {
-            if self.error.is_some() && ctx.input(|i| i.pointer.any_click()) {
-                self.error = None;
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.setup.is_some() {
+                self.ui_setup(ui);
+            } else if let Some(e) = self.load_error.clone() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(40.0);
+                    ui.colored_label(RED, format!("Datei kann nicht gelesen werden:\n{e}"));
+                    ui.add_space(8.0);
+                    if ui.button("Erneut versuchen").clicked() {
+                        self.reload();
+                    }
+                    if ui.button("Neu einrichten …").clicked() {
+                        self.confirm = Some(Confirm::Reset);
+                    }
+                });
+            } else if self.file.is_some() {
+                self.ui_manage(ui);
             }
-            self.ui_editor(ctx);
-            self.ui_confirm_delete(ctx);
-            self.ui_pin_change(ctx);
-        }
-
+        });
+        self.ui_confirm(ctx);
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
 
 // ---------------------------------------------------------------- Helfer
 
-/// "123456" → "123 456", "12345678" → "1234 5678"
+fn expand_tilde(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix('~')
+        && let Some(home) = directories::BaseDirs::new()
+    {
+        return format!("{}{}", home.home_dir().display(), rest);
+    }
+    p.to_string()
+}
+
+fn summary(ui: &mut egui::Ui, f: &GaFile, s: &Settings) {
+    let mut parts = vec![if s.totp {
+        format!("TOTP, {} s", s.step)
+    } else {
+        "HOTP".to_string()
+    }];
+    parts.push(format!("Fenster {}", s.window));
+    if s.totp {
+        parts.push(
+            if s.disallow_reuse {
+                "Codes einmalig"
+            } else {
+                "Wiederverwendung erlaubt"
+            }
+            .into(),
+        );
+    }
+    parts.push(match s.rate_limit {
+        Some((n, m)) => format!("max. {n} Versuche / {m} s"),
+        None => "kein Rate-Limit".into(),
+    });
+    parts.push(format!("{} Notfall-Codes", f.scratch.len()));
+    ui.label(RichText::new(parts.join("  ·  ")).weak());
+}
+
+fn state_label(ui: &mut egui::Ui, s: State, extra: Option<&str>) {
+    match s {
+        State::Ok => ui.colored_label(GREEN, format!("ja {}", extra.unwrap_or(""))),
+        State::Missing => ui.colored_label(RED, "nein"),
+        State::Unknown => ui.label(RichText::new("unbekannt (keine Leserechte?)").weak()),
+        State::NoSsh => ui.label(RichText::new("– OpenSSH-Server nicht installiert?").weak()),
+    };
+}
+
+fn label_issuer(ui: &mut egui::Ui, label: &mut String, issuer: &mut String) {
+    egui::Grid::new("labiss").num_columns(2).show(ui, |ui| {
+        ui.label("Kontoname");
+        ui.text_edit_singleline(label);
+        ui.end_row();
+        ui.label("Aussteller");
+        ui.text_edit_singleline(issuer);
+        ui.end_row();
+    });
+}
+
+fn scratch_grid(ui: &mut egui::Ui, codes: &[String]) {
+    egui::Grid::new("scratch")
+        .num_columns(2)
+        .spacing([28.0, 4.0])
+        .show(ui, |ui| {
+            for (i, c) in codes.iter().enumerate() {
+                ui.label(RichText::new(group(c)).monospace().size(16.0));
+                if i % 2 == 1 {
+                    ui.end_row();
+                }
+            }
+        });
+}
+
 fn group(code: &str) -> String {
+    if !code.is_ascii() {
+        return code.to_string();
+    }
     let mid = code.len() / 2;
     format!("{} {}", &code[..mid], &code[mid..])
+}
+
+fn group_secret(s: &str) -> String {
+    s.as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn accent_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(Color32::BLACK).strong()).fill(ACCENT)
 }
 
-fn centered(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.vertical_centered(|ui| {
-        ui.add_space((ui.available_height() * 0.12).max(8.0));
-        ui.set_max_width(280.0);
-        add(ui);
-    });
-}
-
-fn logo(ui: &mut egui::Ui, tex: &Option<egui::TextureHandle>) {
-    if let Some(t) = tex {
-        ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(72.0, 72.0)));
-        ui.add_space(6.0);
+fn make_qr(ctx: &egui::Context, uri: &str) -> Option<egui::TextureHandle> {
+    let code = qrcode::QrCode::new(uri.as_bytes()).ok()?;
+    let w = code.width();
+    let (quiet, scale) = (4, 6);
+    let size = (w + 2 * quiet) * scale;
+    let colors = code.to_colors();
+    let mut px = vec![Color32::WHITE; size * size];
+    for y in 0..w {
+        for x in 0..w {
+            if colors[y * w + x] == qrcode::Color::Dark {
+                for dy in 0..scale {
+                    let row = ((y + quiet) * scale + dy) * size;
+                    let col = (x + quiet) * scale;
+                    px[row + col..row + col + scale].fill(Color32::BLACK);
+                }
+            }
+        }
     }
+    let img = egui::ColorImage::new([size, size], px);
+    Some(ctx.load_texture("qr", img, egui::TextureOptions::NEAREST))
 }
 
-fn load_logo(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let img = image::load_from_memory(include_bytes!("../assets/icon.png")).ok()?;
-    let img = img
-        .resize(144, 144, image::imageops::FilterType::Lanczos3)
-        .to_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    let ci = egui::ColorImage::from_rgba_unmultiplied(size, &img);
-    Some(ctx.load_texture("logo", ci, Default::default()))
+fn qr_cached(
+    cache: &mut Option<(String, egui::TextureHandle)>,
+    ctx: &egui::Context,
+    uri: &str,
+) -> Option<egui::TextureHandle> {
+    if let Some((u, t)) = cache
+        && u == uri
+    {
+        return Some(t.clone());
+    }
+    let t = make_qr(ctx, uri)?;
+    *cache = Some((uri.to_string(), t.clone()));
+    Some(t)
 }
 
 fn setup_style(ctx: &egui::Context) {

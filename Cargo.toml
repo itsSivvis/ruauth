@@ -1,30 +1,26 @@
 [package]
 name = "ruauth"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Desktop-Authenticator (TOTP, Google-Authenticator-kompatibel) – Rust-Port von JAuth"
+description = "Grafische Oberfläche für google-authenticator (libpam-google-authenticator): 2FA für SSH/Login einrichten und verwalten"
 license = "MIT"
 repository = "https://github.com/itsSivvis/ruauth"
 readme = "README.md"
-keywords = ["totp", "2fa", "authenticator", "otp", "gui"]
+keywords = ["google-authenticator", "pam", "2fa", "totp", "gui"]
 categories = ["authentication", "gui"]
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 arboard = { version = "3", default-features = false }
-argon2 = "0.6"
-chacha20poly1305 = "0.11"
 getrandom = "0.4"
 hmac = "0.13"
 sha1 = "0.11"
-sha2 = "0.11"
 data-encoding = "2"
 directories = "6"
-url = "2"
 percent-encoding = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-zeroize = { version = "1", features = ["derive"] }
+zeroize = "1"
+qrcode = { version = "0.15", default-features = false }
+gethostname = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
@@ -42,6 +38,7 @@ maintainer = "itsSivvis"
 copyright = "2026 itsSivvis; JAuth (c) Harvard Informatics, MIT"
 section = "utils"
 priority = "optional"
+recommends = "libpam-google-authenticator"
 assets = [
     ["target/release/ruauth", "usr/bin/", "755"],
     ["packaging/ruauth.desktop", "usr/share/applications/", "644"],
@@ -56,3 +53,6 @@ assets = [
     { source = "packaging/ruauth.desktop", dest = "/usr/share/applications/ruauth.desktop", mode = "644" },
     { source = "assets/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/ruauth.png", mode = "644" },
 ]
+
+[package.metadata.generate-rpm.recommends]
+google-authenticator = "*"
