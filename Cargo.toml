@@ -1,0 +1,58 @@
+[package]
+name = "ruauth"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop-Authenticator (TOTP, Google-Authenticator-kompatibel) – Rust-Port von JAuth"
+license = "MIT"
+repository = "https://github.com/itsSivvis/ruauth"
+readme = "README.md"
+keywords = ["totp", "2fa", "authenticator", "otp", "gui"]
+categories = ["authentication", "gui"]
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+arboard = { version = "3", default-features = false }
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+getrandom = "0.4"
+hmac = "0.13"
+sha1 = "0.11"
+sha2 = "0.11"
+data-encoding = "2"
+directories = "6"
+url = "2"
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zeroize = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[package.metadata.deb]
+maintainer = "itsSivvis"
+copyright = "2026 itsSivvis; JAuth (c) Harvard Informatics, MIT"
+section = "utils"
+priority = "optional"
+assets = [
+    ["target/release/ruauth", "usr/bin/", "755"],
+    ["packaging/ruauth.desktop", "usr/share/applications/", "644"],
+    ["assets/icon.png", "usr/share/icons/hicolor/256x256/apps/ruauth.png", "644"],
+    ["README.md", "usr/share/doc/ruauth/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+license = "MIT"
+assets = [
+    { source = "target/release/ruauth", dest = "/usr/bin/ruauth", mode = "755" },
+    { source = "packaging/ruauth.desktop", dest = "/usr/share/applications/ruauth.desktop", mode = "644" },
+    { source = "assets/icon.png", dest = "/usr/share/icons/hicolor/256x256/apps/ruauth.png", mode = "644" },
+]

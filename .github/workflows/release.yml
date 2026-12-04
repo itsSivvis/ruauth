@@ -1,0 +1,137 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    # Ältere glibc-Basis → läuft auf mehr Distributionen
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Abhängigkeiten
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev libfuse2 file
+          cargo install cargo-deb cargo-generate-rpm --locked
+      - name: Build
+        run: cargo build --release
+      - name: Test
+        run: cargo test --release
+      - name: Version
+        id: v
+        run: echo "version=$(cargo pkgid | sed 's/.*[#@]//')" >> "$GITHUB_OUTPUT"
+      - name: deb
+        run: cargo deb --no-build --no-strip -o dist/
+      - name: rpm
+        run: cargo generate-rpm -o dist/
+      - name: tar.gz
+        run: |
+          mkdir -p dist pkg/ruauth
+          cp target/release/ruauth README.md LICENSE pkg/ruauth/
+          tar -C pkg -czf dist/ruauth-${{ steps.v.outputs.version }}-linux-x86_64.tar.gz ruauth
+      - name: AppImage
+        run: |
+          set -e
+          APP=RuAuth.AppDir
+          mkdir -p $APP/usr/bin $APP/usr/share/applications $APP/usr/share/icons/hicolor/256x256/apps
+          cp target/release/ruauth $APP/usr/bin/
+          cp packaging/ruauth.desktop $APP/usr/share/applications/
+          cp packaging/ruauth.desktop $APP/
+          cp assets/icon.png $APP/usr/share/icons/hicolor/256x256/apps/ruauth.png
+          cp assets/icon.png $APP/ruauth.png
+          ln -s usr/bin/ruauth $APP/AppRun
+          curl -fsSL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          ARCH=x86_64 ./appimagetool --appimage-extract-and-run $APP dist/RuAuth-${{ steps.v.outputs.version }}-x86_64.AppImage
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Test
+        run: cargo test --release
+      - name: Paket
+        shell: pwsh
+        run: |
+          $v = (cargo pkgid) -replace '.*[#@]', ''
+          New-Item -ItemType Directory -Force dist, pkg\RuAuth | Out-Null
+          Copy-Item target\release\ruauth.exe dist\RuAuth-$v-windows-x86_64.exe
+          Copy-Item target\release\ruauth.exe, README.md, LICENSE pkg\RuAuth\
+          Compress-Archive -Path pkg\RuAuth -DestinationPath dist\RuAuth-$v-windows-x86_64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (Universal Binary)
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          mkdir -p target/universal
+          lipo -create -output target/universal/ruauth \
+            target/aarch64-apple-darwin/release/ruauth \
+            target/x86_64-apple-darwin/release/ruauth
+      - name: Test
+        run: cargo test --release
+      - name: .app + .dmg
+        run: |
+          set -e
+          V=$(cargo pkgid | sed 's/.*[#@]//')
+          APP=dist/RuAuth.app
+          mkdir -p $APP/Contents/MacOS $APP/Contents/Resources
+          cp target/universal/ruauth $APP/Contents/MacOS/
+          cp assets/icon.icns $APP/Contents/Resources/icon.icns
+          sed "s/__VERSION__/$V/g" packaging/macos/Info.plist > $APP/Contents/Info.plist
+          # Ad-hoc-Signatur (kein Apple-Developer-Zertifikat)
+          codesign --force --deep -s - $APP
+          ln -s /Applications dist/Applications
+          hdiutil create -volname RuAuth -srcfolder dist -ov -format UDZO RuAuth-$V-macos-universal.dmg
+          rm dist/Applications
+          (cd dist && zip -qry ../RuAuth-$V-macos-universal.app.zip RuAuth.app)
+          mkdir -p out && mv RuAuth-$V-macos-universal.* out/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos
+          path: out/*
+
+  release:
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Prüfsummen
+        run: cd artifacts && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: artifacts/*
+          generate_release_notes: true
