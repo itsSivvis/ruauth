@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=RuAuth
-GenericName=google-authenticator GUI
-Comment=Zwei-Faktor-Anmeldung (google-authenticator, PAM) einrichten und verwalten
+GenericName=Authenticator
+Comment=2FA-Codes (Import aus Google Authenticator) und google-authenticator-PAM-Verwaltung
 Exec=ruauth
 Icon=ruauth
 Terminal=false

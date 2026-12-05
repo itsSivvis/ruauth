@@ -5,10 +5,14 @@ use eframe::egui::{self, Color32, RichText};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime};
 
-const ACCENT: Color32 = Color32::from_rgb(255, 140, 40);
-const RED: Color32 = Color32::from_rgb(235, 90, 70);
-const GREEN: Color32 = Color32::from_rgb(110, 200, 120);
-const CLIPBOARD_CLEAR: Duration = Duration::from_secs(30);
+use crate::accounts_ui::AccountsView;
+use crate::shared::{ACCENT, GREEN, RED, Shared, accent_button, group};
+
+#[derive(PartialEq, Clone, Copy)]
+enum Section {
+    Accounts,
+    Pam,
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab {
@@ -51,9 +55,9 @@ pub struct RuAuthApp {
     verified: Option<bool>,
     qr: Option<(String, egui::TextureHandle)>,
     status: Option<system::Status>,
-    toast: Option<(String, Instant, bool)>,
-    clipboard: Option<arboard::Clipboard>,
-    copied: Option<(String, Instant)>,
+    shared: Shared,
+    accounts: AccountsView,
+    section: Section,
     always_on_top: bool,
 }
 
@@ -82,9 +86,9 @@ impl RuAuthApp {
             verified: None,
             qr: None,
             status: None,
-            toast: None,
-            clipboard: arboard::Clipboard::new().ok(),
-            copied: None,
+            shared: Shared::new(),
+            accounts: AccountsView::new(crate::vault::default_path()),
+            section: Section::Accounts,
             always_on_top: false,
         };
         app.reload();
@@ -168,49 +172,78 @@ impl RuAuthApp {
     // ------------------------------------------------------------ Helfer
 
     fn notify(&mut self, m: impl Into<String>) {
-        self.toast = Some((m.into(), Instant::now(), false));
+        self.shared.notify(m);
     }
 
     fn notify_err(&mut self, m: impl Into<String>) {
-        self.toast = Some((m.into(), Instant::now(), true));
+        self.shared.notify_err(m);
     }
 
     fn copy(&mut self, text: &str, what: &str) {
-        let ok = self
-            .clipboard
-            .as_mut()
-            .is_some_and(|c| c.set_text(text.to_string()).is_ok());
-        if ok {
-            self.copied = Some((text.to_string(), Instant::now()));
-            self.notify(format!("{what} kopiert (wird nach 30 s geleert)"));
-        } else {
-            self.notify_err("Zwischenablage nicht verfügbar");
-        }
-    }
-
-    fn clear_clipboard_if_due(&mut self) {
-        let Some((text, at)) = &self.copied else {
-            return;
-        };
-        if at.elapsed() < CLIPBOARD_CLEAR {
-            return;
-        }
-        if let Some(cb) = self.clipboard.as_mut()
-            && cb.get_text().ok().as_deref() == Some(text.as_str())
-        {
-            let _ = cb.set_text(String::new());
-        }
-        self.copied = None;
+        self.shared.copy(text, what);
     }
 
     // ------------------------------------------------------------ Oberfläche
 
     fn ui_header(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            ui.selectable_value(
+                &mut self.section,
+                Section::Accounts,
+                RichText::new("Konten").strong(),
+            )
+            .on_hover_text(
+                "Codes deiner Konten, z. B. aus der Google-Authenticator-App übertragen",
+            );
+            ui.selectable_value(
+                &mut self.section,
+                Section::Pam,
+                RichText::new("PAM / SSH-Login").strong(),
+            )
+            .on_hover_text("~/.google_authenticator für pam_google_authenticator einrichten");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("Menü", |ui| {
+                    if ui
+                        .checkbox(&mut self.always_on_top, "Immer im Vordergrund")
+                        .changed()
+                    {
+                        let level = if self.always_on_top {
+                            egui::WindowLevel::AlwaysOnTop
+                        } else {
+                            egui::WindowLevel::Normal
+                        };
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+                    }
+                    if self.section == Section::Pam {
+                        ui.separator();
+                        if ui.button("PAM: neu einrichten (neues Secret) …").clicked() {
+                            self.confirm = Some(Confirm::Reset);
+                            ui.close();
+                        }
+                        if ui.button("PAM: Standarddatei öffnen").clicked() {
+                            self.path = gafile::default_path();
+                            self.path_input = self.path.display().to_string();
+                            self.setup = None;
+                            self.show_secret = false;
+                            self.reload();
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.label(RichText::new(format!("RuAuth {}", env!("CARGO_PKG_VERSION"))).weak());
+                    ui.hyperlink_to("Projektseite", "https://github.com/itsSivvis/ruauth");
+                });
+            });
+        });
+        if self.section != Section::Pam {
+            return;
+        }
+        ui.horizontal(|ui| {
             ui.label("Datei:");
             let r = ui.add(
                 egui::TextEdit::singleline(&mut self.path_input)
-                    .desired_width(ui.available_width() - 130.0),
+                    .desired_width(ui.available_width() - 70.0),
             );
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.button("Laden").clicked() || enter {
@@ -220,35 +253,6 @@ impl RuAuthApp {
                 self.show_secret = false;
                 self.reload();
             }
-            ui.menu_button("Menü", |ui| {
-                if ui.button("Neu einrichten (neues Secret) …").clicked() {
-                    self.confirm = Some(Confirm::Reset);
-                    ui.close();
-                }
-                if ui
-                    .checkbox(&mut self.always_on_top, "Immer im Vordergrund")
-                    .changed()
-                {
-                    let level = if self.always_on_top {
-                        egui::WindowLevel::AlwaysOnTop
-                    } else {
-                        egui::WindowLevel::Normal
-                    };
-                    ui.ctx()
-                        .send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
-                }
-                if ui.button("Standarddatei öffnen").clicked() {
-                    self.path = gafile::default_path();
-                    self.path_input = self.path.display().to_string();
-                    self.setup = None;
-                    self.show_secret = false;
-                    self.reload();
-                    ui.close();
-                }
-                ui.separator();
-                ui.label(RichText::new(format!("RuAuth {}", env!("CARGO_PKG_VERSION"))).weak());
-                ui.hyperlink_to("Projektseite", "https://github.com/itsSivvis/ruauth");
-            });
         });
     }
 
@@ -825,7 +829,14 @@ impl RuAuthApp {
 impl eframe::App for RuAuthApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = &ui.ctx().clone();
-        self.clear_clipboard_if_due();
+        self.shared.tick();
+        for f in ui.input(|i| i.raw.dropped_files.clone()) {
+            let p = f.path();
+            if !p.as_os_str().is_empty() {
+                self.section = Section::Accounts;
+                self.accounts.dropped_file(p.to_path_buf());
+            }
+        }
 
         // Änderungen von außen (PAM-Modul, CLI) automatisch übernehmen
         if self.last_poll.elapsed() > Duration::from_secs(1) {
@@ -834,20 +845,13 @@ impl eframe::App for RuAuthApp {
                 self.reload();
             }
         }
-        if self
-            .toast
-            .as_ref()
-            .is_some_and(|(_, t, err)| t.elapsed() > Duration::from_secs(if *err { 6 } else { 3 }))
-        {
-            self.toast = None;
-        }
 
         egui::Panel::top("top").show(ui, |ui| {
             ui.add_space(4.0);
             self.ui_header(ui);
             ui.add_space(2.0);
         });
-        egui::Panel::bottom("status").show(ui, |ui| match &self.toast {
+        egui::Panel::bottom("status").show(ui, |ui| match &self.shared.toast {
             Some((t, _, true)) => {
                 ui.colored_label(RED, t);
             }
@@ -856,14 +860,16 @@ impl eframe::App for RuAuthApp {
             }
             None => {
                 ui.label(
-                    RichText::new("RuAuth – Oberfläche für google-authenticator (PAM)")
+                    RichText::new("RuAuth – Authenticator & google-authenticator-GUI")
                         .weak()
                         .small(),
                 );
             }
         });
         egui::CentralPanel::default().show(ui, |ui| {
-            if self.setup.is_some() {
+            if self.section == Section::Accounts {
+                self.accounts.ui(ui, &mut self.shared);
+            } else if self.setup.is_some() {
                 self.ui_setup(ui);
             } else if let Some(e) = self.load_error.clone() {
                 ui.vertical_centered(|ui| {
@@ -881,7 +887,9 @@ impl eframe::App for RuAuthApp {
                 self.ui_manage(ui);
             }
         });
-        self.ui_confirm(ctx);
+        if self.section == Section::Pam {
+            self.ui_confirm(ctx);
+        }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
@@ -956,24 +964,12 @@ fn scratch_grid(ui: &mut egui::Ui, codes: &[String]) {
         });
 }
 
-fn group(code: &str) -> String {
-    if !code.is_ascii() {
-        return code.to_string();
-    }
-    let mid = code.len() / 2;
-    format!("{} {}", &code[..mid], &code[mid..])
-}
-
 fn group_secret(s: &str) -> String {
     s.as_bytes()
         .chunks(4)
         .map(|c| std::str::from_utf8(c).unwrap_or(""))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-fn accent_button(text: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(text).color(Color32::BLACK).strong()).fill(ACCENT)
 }
 
 fn make_qr(ctx: &egui::Context, uri: &str) -> Option<egui::TextureHandle> {

@@ -1,14 +1,46 @@
 # RuAuth
 
-**Grafische Oberfläche für [google-authenticator](https://github.com/google/google-authenticator-libpam)** (`libpam-google-authenticator`), geschrieben in Rust.
+Desktop-Authenticator in Rust mit zwei Bereichen:
 
-Mit RuAuth richtest du die Zwei-Faktor-Anmeldung für SSH, `sudo` oder den Login ein und verwaltest sie anschließend, ohne das interaktive Kommandozeilenprogramm `google-authenticator`.
-RuAuth liest und schreibt dieselbe Datei `~/.google_authenticator`, die das PAM-Modul `pam_google_authenticator.so` auswertet.
+1. **Konten**: zeigt die Codes deiner 2FA-Konten am Desktop an. Die Konten übernimmst du direkt aus der **Google-Authenticator-App** (Export-QR-Code) oder aus `otpauth://`-Links.
+2. **PAM / SSH-Login**: grafische Oberfläche für [google-authenticator](https://github.com/google/google-authenticator-libpam) (`libpam-google-authenticator`), um die Zwei-Faktor-Anmeldung für SSH, `sudo` oder den Login einzurichten und zu verwalten.
+
 Die Idee stammt von [JAuth](https://github.com/harvardinformatics/JAuth).
+
+![Konten](docs/konten.png) ![Import](docs/import.png)
+
+## Konten aus Google Authenticator übernehmen
+
+Google bietet keine Schnittstelle, über die ein Desktop-Programm die mit deinem Google-Konto synchronisierten Codes abrufen könnte. Die App kann sie aber exportieren:
+
+1. Google Authenticator auf dem Handy öffnen: **Menü → Konten übertragen → Konten exportieren** und die Konten auswählen.
+2. Den angezeigten QR-Code **abfotografieren**, denn Android blockiert auf diesem Bildschirm Screenshots. Unter iOS geht auch ein Screenshot.
+3. In RuAuth unter **Konten → Importieren** das Bild einlesen. Das geht per Zwischenablage, per Pfad oder indem du die Bilddatei ins Fenster ziehst. Alternativ kannst du einen `otpauth-migration://`-Link einfügen.
+4. Bei vielen Konten zeigt die App mehrere QR-Codes an. RuAuth weist darauf hin, dann einfach alle nacheinander einlesen.
+
+Die Konten bleiben in der Handy-App und in deinem Google-Konto erhalten. RuAuth bekommt eine Kopie.
+Unterstützt werden TOTP und HOTP mit SHA1, SHA256 und SHA512 sowie 6 oder 8 Stellen. MD5-Konten werden übersprungen.
+
+### Speicherung der Konten
+
+Die Konten liegen ausschließlich lokal in einem verschlüsselten Tresor, der mit deiner PIN bzw. deinem Passwort geschützt ist:
+
+| | |
+|---|---|
+| Schlüsselableitung | Argon2id (64 MiB, 3 Iterationen, zufälliger Salt) |
+| Verschlüsselung | XChaCha20-Poly1305 (neue Nonce bei jedem Speichern) |
+| Speicherort | Linux `~/.config/ruauth/vault.json` · Windows `%APPDATA%\ruauth\config\vault.json` · macOS `~/Library/Application Support/ruauth/vault.json` (änderbar über `RUAUTH_VAULT`) |
+
+Nach 5 Minuten ohne Eingabe sperrt sich der Tresor automatisch. Kopierte Codes werden nach 30 Sekunden aus der Zwischenablage gelöscht.
+**Ohne PIN lässt sich der Tresor nicht wiederherstellen.** Die Handy-App bleibt deshalb die eigentliche Quelle.
+
+## Bereich „PAM / SSH-Login“
+
+RuAuth liest und schreibt dieselbe Datei `~/.google_authenticator`, die das PAM-Modul `pam_google_authenticator.so` auswertet. Damit ersetzt es das interaktive Kommandozeilenprogramm `google-authenticator`.
 
 ![Screenshot](docs/screenshot.png)
 
-## Funktionen
+### Funktionen
 
 | Bereich | Was RuAuth kann |
 |---|---|

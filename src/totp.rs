@@ -26,11 +26,53 @@ pub fn encode_secret(bytes: &[u8]) -> String {
     data_encoding::BASE32_NOPAD.encode(bytes)
 }
 
-pub fn hotp(key: &[u8], counter: u64, digits: u32) -> String {
-    let mut m =
-        <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(key).expect("beliebige Schlüssellänge");
-    m.update(&counter.to_be_bytes());
-    let mut h = m.finalize().into_bytes().to_vec();
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Algorithm {
+    #[default]
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+impl Algorithm {
+    pub const ALL: [Algorithm; 3] = [Algorithm::Sha1, Algorithm::Sha256, Algorithm::Sha512];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Algorithm::Sha1 => "SHA1",
+            Algorithm::Sha256 => "SHA256",
+            Algorithm::Sha512 => "SHA512",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_uppercase().replace('-', "").as_str() {
+            "SHA1" => Some(Algorithm::Sha1),
+            "SHA256" => Some(Algorithm::Sha256),
+            "SHA512" => Some(Algorithm::Sha512),
+            _ => None,
+        }
+    }
+}
+
+fn digest(alg: Algorithm, key: &[u8], msg: &[u8]) -> Vec<u8> {
+    macro_rules! run {
+        ($h:ty) => {{
+            let mut m =
+                <Hmac<$h> as KeyInit>::new_from_slice(key).expect("beliebige Schlüssellänge");
+            m.update(msg);
+            m.finalize().into_bytes().to_vec()
+        }};
+    }
+    match alg {
+        Algorithm::Sha1 => run!(sha1::Sha1),
+        Algorithm::Sha256 => run!(sha2::Sha256),
+        Algorithm::Sha512 => run!(sha2::Sha512),
+    }
+}
+
+pub fn hotp_with(alg: Algorithm, key: &[u8], counter: u64, digits: u32) -> String {
+    let mut h = digest(alg, key, &counter.to_be_bytes());
     let off = (h[h.len() - 1] & 0x0f) as usize;
     let bin = u32::from_be_bytes([h[off] & 0x7f, h[off + 1], h[off + 2], h[off + 3]]);
     h.zeroize();
@@ -39,6 +81,10 @@ pub fn hotp(key: &[u8], counter: u64, digits: u32) -> String {
         bin as u64 % 10u64.pow(digits),
         w = digits as usize
     )
+}
+
+pub fn hotp(key: &[u8], counter: u64, digits: u32) -> String {
+    hotp_with(Algorithm::Sha1, key, counter, digits)
 }
 
 /// 6-stelliger Code für ein Base32-Secret und einen Zähler (wie pam_google_authenticator).
@@ -76,6 +122,18 @@ mod tests {
         assert_eq!(hotp(k, 59 / 30, 8), "94287082");
         assert_eq!(hotp(k, 1111111109 / 30, 8), "07081804");
         assert_eq!(hotp(k, 20000000000 / 30, 8), "65353130");
+        let k256 = b"12345678901234567890123456789012";
+        let k512 = b"1234567890123456789012345678901234567890123456789012345678901234";
+        assert_eq!(hotp_with(Algorithm::Sha256, k256, 59 / 30, 8), "46119246");
+        assert_eq!(hotp_with(Algorithm::Sha512, k512, 59 / 30, 8), "90693936");
+        assert_eq!(
+            hotp_with(Algorithm::Sha256, k256, 20000000000 / 30, 8),
+            "77737706"
+        );
+        assert_eq!(
+            hotp_with(Algorithm::Sha512, k512, 20000000000 / 30, 8),
+            "47863826"
+        );
     }
 
     #[test]

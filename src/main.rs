@@ -1,9 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
+mod accounts_ui;
 mod app;
 mod gafile;
+mod qrscan;
+mod shared;
 mod system;
 mod totp;
+mod vault;
 
 use eframe::egui;
 
@@ -42,7 +47,7 @@ fn main() -> eframe::Result<()> {
             }
         });
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("RuAuth – google-authenticator")
+        .with_title("RuAuth")
         .with_app_id("ruauth")
         .with_inner_size([500.0, 680.0])
         .with_min_inner_size([420.0, 420.0]);
